@@ -6,6 +6,8 @@ use crate::proto::Error;
 
 use crate::hpack;
 
+use super::buffer_pool::{self, BufferKind};
+
 use futures_core::Stream;
 
 use bytes::{Buf, BytesMut};
@@ -28,6 +30,10 @@ pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
 
     decoder: FrameDecoder,
+
+    /// How many bytes of the read buffer's allocation lie before it, as far
+    /// as known: those of the frames split off from it, see `buffer_pool`.
+    read_buffer_used: usize,
 }
 
 #[derive(Debug)]
@@ -65,9 +71,16 @@ enum Continuable {
 }
 
 impl<T> FramedRead<T> {
+    /// A connection holds a read buffer only while there is data to read:
+    /// `inner` should be made with no buffer capacity, and one is taken from
+    /// the pool when a read starts, see `poll_next`.
     pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
-        FramedRead { inner, decoder }
+        FramedRead {
+            inner,
+            decoder,
+            read_buffer_used: 0,
+        }
     }
 
     pub fn get_ref(&self) -> &T {
@@ -76,6 +89,11 @@ impl<T> FramedRead<T> {
 
     pub fn get_mut(&mut self) -> &mut T {
         self.inner.get_mut()
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_buffer_capacity(&self) -> usize {
+        self.inner.read_buffer().capacity()
     }
 
     /// Returns the current max frame size setting
@@ -440,8 +458,33 @@ where
         let _e = span.enter();
         loop {
             tracing::trace!("poll");
-            let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
-                Some(Ok(bytes)) => bytes,
+            if self.inner.read_buffer().capacity() == 0 {
+                let (buf, used) = buffer_pool::take(BufferKind::Read);
+                *self.inner.read_buffer_mut() = buf;
+                self.read_buffer_used = used;
+            }
+            let polled = Pin::new(&mut self.inner).poll_next(cx);
+            if polled.is_pending() && self.inner.read_buffer().is_empty() {
+                // Waiting for data with nothing buffered: an idle connection
+                // holds no read buffer.
+                let used = self.read_buffer_used;
+                buffer_pool::give(
+                    BufferKind::Read,
+                    std::mem::take(self.inner.read_buffer_mut()),
+                    used,
+                );
+            }
+            let bytes = match ready!(polled) {
+                Some(Ok(bytes)) => {
+                    // The frame was split off from the front of the buffer,
+                    // header included. Nothing else moves the buffer's start:
+                    // `Codec::new` sets `num_skip(0)`, and
+                    // `LengthDelimitedCodec` reads the header without
+                    // advancing the buffer. If that changed, this would count
+                    // too little and the pool's bound would not hold.
+                    self.read_buffer_used += bytes.len();
+                    bytes
+                }
                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
                 None => return Poll::Ready(None),
             };
